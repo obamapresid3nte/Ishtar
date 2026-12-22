@@ -3,7 +3,7 @@ on: workflow_dispatch
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -38,9 +38,9 @@ jobs:
           echo "$RELEASE_JSON" | jq -r '.assets[].name'
 
           TOOLCHAIN_URL=$(echo "$RELEASE_JSON" | jq -r --arg ver "$VERSION_ID" '
-            [ .assets[] | select((.name | test("\\.tar\\.(xz|gz)$")) and (.name | test("aarch64|arm64"; "i") | not)) ] as $cands |
-            ( ($cands | map(select(.name | contains($ver))) | .[0].browser_download_url) //
-              ($cands | .[0].browser_download_url) // empty )
+            [ .assets[] | select((.name | test("\\.tar\\.(xz|gz)$")) and (.name | test("aarch64|arm64"; "i") | not)) ] | sort_by(.name) as $cands |
+            ( ($cands | map(select(.name | contains($ver))) | .[-1]?.browser_download_url) //
+              ($cands | .[-1]?.browser_download_url) // empty )
           ')
 
           if [ -z "$TOOLCHAIN_URL" ]; then
@@ -53,9 +53,9 @@ jobs:
           curl -fsSL "$TOOLCHAIN_URL" -o "/tmp/$ARCHIVE_NAME"
           tar -xf "/tmp/$ARCHIVE_NAME" -C /tmp/toolchain_extract
 
-          CLANG_BIN=$(find /tmp/toolchain_extract -type f -name clang -path '*/iphone/bin/clang' | head -n 1 || true)
+          CLANG_BIN=$(find /tmp/toolchain_extract \( -type f -o -type l \) -name clang -path '*/iphone/bin/clang' | head -n 1 || true)
           if [ -z "$CLANG_BIN" ]; then
-            CLANG_BIN=$(find /tmp/toolchain_extract -type f -name clang -path '*/bin/clang' | head -n 1 || true)
+            CLANG_BIN=$(find /tmp/toolchain_extract \( -type f -o -type l \) -name clang -path '*/bin/clang' | head -n 1 || true)
           fi
           if [ -z "$CLANG_BIN" ]; then
             echo "ERROR: Could not locate clang inside extracted archive."
@@ -63,12 +63,22 @@ jobs:
             exit 1
           fi
 
-          IPHONE_DIR=$(dirname "$(dirname "$CLANG_BIN")")
-          echo "Found toolchain root: $IPHONE_DIR"
-          rm -rf "$HOME/theos/toolchain/linux/iphone"
-          mv "$IPHONE_DIR" "$HOME/theos/toolchain/linux/iphone"
+          if [ -d /tmp/toolchain_extract/linux ]; then
+            echo "Installing full linux toolchain layout (iphone + host)..."
+            for entry in /tmp/toolchain_extract/linux/*; do
+              name=$(basename "$entry")
+              rm -rf "$HOME/theos/toolchain/linux/$name"
+              mv "$entry" "$HOME/theos/toolchain/linux/$name"
+            done
+          else
+            IPHONE_DIR=$(dirname "$(dirname "$CLANG_BIN")")
+            echo "Found toolchain root: $IPHONE_DIR"
+            rm -rf "$HOME/theos/toolchain/linux/iphone"
+            mv "$IPHONE_DIR" "$HOME/theos/toolchain/linux/iphone"
+          fi
           rm -rf /tmp/toolchain_extract "/tmp/$ARCHIVE_NAME"
 
+          ls -la "$HOME/theos/toolchain/linux/iphone/bin/clang"
           "$HOME/theos/toolchain/linux/iphone/bin/clang" --version
 
           if [ ! -x "$HOME/theos/toolchain/linux/iphone/bin/ldid" ] && ! command -v ldid >/dev/null 2>&1; then
