@@ -11,34 +11,123 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential git curl fakeroot dpkg-dev
+          sudo apt-get install -y build-essential git curl ca-certificates fakeroot dpkg-dev xz-utils jq
 
       - name: Install Theos
         run: |
-          git clone --recursive https://github.com/theos/theos.git $HOME/theos
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
-      
-      
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
       - name: Install iOS SDK
         run: |
-          rm -rf $HOME/theos/sdks
-          git clone --depth 1 https://github.com/theos/sdks.git $HOME/theos/sdks
+          rm -rf "$HOME/theos/sdks"
+          git clone --depth 1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+          echo "Available SDKs:"
+          ls -1 "$HOME/theos/sdks"
 
+      - name: Install iOS Toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/theos/toolchain/linux" /tmp/toolchain_extract
+          . /etc/os-release
+          echo "Runner OS: Ubuntu ${VERSION_ID} ($(uname -m))"
 
+          RELEASE_JSON=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/kabiroberai/swift-toolchain-linux/releases/latest)
+          echo "Available toolchain assets:"
+          echo "$RELEASE_JSON" | jq -r '.assets[].name'
+
+          TOOLCHAIN_URL=$(echo "$RELEASE_JSON" | jq -r --arg ver "$VERSION_ID" '
+            [ .assets[] | select((.name | test("\\.tar\\.(xz|gz)$")) and (.name | test("aarch64|arm64"; "i") | not)) ] as $cands |
+            ( ($cands | map(select(.name | contains($ver))) | .[0].browser_download_url) //
+              ($cands | .[0].browser_download_url) // empty )
+          ')
+
+          if [ -z "$TOOLCHAIN_URL" ]; then
+            echo "ERROR: Could not find a matching toolchain archive."
+            exit 1
+          fi
+
+          ARCHIVE_NAME=$(basename "$TOOLCHAIN_URL")
+          echo "Downloading: $TOOLCHAIN_URL"
+          curl -fsSL "$TOOLCHAIN_URL" -o "/tmp/$ARCHIVE_NAME"
+          tar -xf "/tmp/$ARCHIVE_NAME" -C /tmp/toolchain_extract
+
+          CLANG_BIN=$(find /tmp/toolchain_extract -type f -name clang -path '*/iphone/bin/clang' | head -n 1 || true)
+          if [ -z "$CLANG_BIN" ]; then
+            CLANG_BIN=$(find /tmp/toolchain_extract -type f -name clang -path '*/bin/clang' | head -n 1 || true)
+          fi
+          if [ -z "$CLANG_BIN" ]; then
+            echo "ERROR: Could not locate clang inside extracted archive."
+            find /tmp/toolchain_extract -maxdepth 4
+            exit 1
+          fi
+
+          IPHONE_DIR=$(dirname "$(dirname "$CLANG_BIN")")
+          echo "Found toolchain root: $IPHONE_DIR"
+          rm -rf "$HOME/theos/toolchain/linux/iphone"
+          mv "$IPHONE_DIR" "$HOME/theos/toolchain/linux/iphone"
+          rm -rf /tmp/toolchain_extract "/tmp/$ARCHIVE_NAME"
+
+          "$HOME/theos/toolchain/linux/iphone/bin/clang" --version
+
+          if [ ! -x "$HOME/theos/toolchain/linux/iphone/bin/ldid" ] && ! command -v ldid >/dev/null 2>&1; then
+            echo "ldid not found; checking ProcursusTeam/ldid latest release..."
+            LDID_URL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/ProcursusTeam/ldid/releases/latest | jq -r '
+              [.assets[] | select((.name | test("linux"; "i")) and (.name | test("x86_64|amd64"; "i")) and (.name | test("\\.(tar|zip|deb|zst|gz|xz)"; "i") | not))] |
+              .[0].browser_download_url // empty
+            ')
+            if [ -n "$LDID_URL" ]; then
+              echo "Downloading ldid: $LDID_URL"
+              curl -fsSL "$LDID_URL" -o "$HOME/theos/toolchain/linux/iphone/bin/ldid"
+              chmod +x "$HOME/theos/toolchain/linux/iphone/bin/ldid"
+            else
+              echo "WARNING: Could not find a standalone Linux x86_64 ldid binary. Signing may fail if Theos requires it."
+            fi
+          fi
 
       - name: Compile
         run: |
-          SDK_VER=$(ls -1 $HOME/theos/sdks | grep -oE 'iPhoneOS[0-9]+\.[0-9]+' | sort -V | tail -n 1 | sed 's/iPhoneOS//')
+          SDK_VER=$(ls -1 "$HOME/theos/sdks" | grep -oE 'iPhoneOS[0-9]+\.[0-9]+' | sort -V | tail -n 1 | sed 's/iPhoneOS//' || true)
+          if [ -z "$SDK_VER" ] || [ ! -d "$HOME/theos/sdks/iPhoneOS${SDK_VER}.sdk" ]; then
+            echo "ERROR: Could not find a valid iPhoneOS SDK in $HOME/theos/sdks"
+            ls -la "$HOME/theos/sdks"
+            exit 1
+          fi
           echo "Using SDK version: $SDK_VER"
           ln -sfn "$HOME/theos/sdks/iPhoneOS${SDK_VER}.sdk" "$HOME/theos/sdks/iPhoneOS16.0.sdk"
           make package FINALPACKAGE=1 TARGET=iphone:clang:${SDK_VER}:15.0 SYSROOT="$HOME/theos/sdks/iPhoneOS${SDK_VER}.sdk"
 
-
+      - name: Collect build outputs
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/build-output"
+          if compgen -G ".theos/obj/*.dylib" > /dev/null; then
+            cp -v .theos/obj/*.dylib "$GITHUB_WORKSPACE/build-output/"
+          elif [ -d .theos/obj ]; then
+            find .theos/obj -type f -name '*.dylib' | while IFS= read -r f; do
+              rel="${f#.theos/obj/}"
+              dest="$GITHUB_WORKSPACE/build-output/$rel"
+              mkdir -p "$(dirname "$dest")"
+              cp -v "$f" "$dest"
+            done
+          fi
+          if compgen -G "packages/*.deb" > /dev/null; then
+            cp -v packages/*.deb "$GITHUB_WORKSPACE/build-output/"
+          fi
+          if [ -f Z_Ishtar.plist ]; then
+            cp -v Z_Ishtar.plist "$GITHUB_WORKSPACE/build-output/"
+          fi
+          echo "Collected files:"
+          find "$GITHUB_WORKSPACE/build-output" -type f -ls
+          OUTPUT_FILES=$(find "$GITHUB_WORKSPACE/build-output" -type f \( -name '*.dylib' -o -name '*.deb' \))
+          if [ -z "$OUTPUT_FILES" ]; then
+            echo "ERROR: No .dylib or .deb files were produced."
+            exit 1
+          fi
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Ishtar-build
-          path: |
-            packages/*.deb
-            .theos/obj/**/*.dylib
+          path: build-output/
+          if-no-files-found: error
